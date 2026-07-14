@@ -121,10 +121,10 @@ class TestBatchProcessing:
         mock_async_vector_store.delete.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_async_pipeline_no_rollback_on_first_batch_error(
+    async def test_async_pipeline_no_rollback_before_insert_starts(
         self, mock_documents, mock_async_vector_store
     ):
-        """Test that no rollback occurs if first batch fails (nothing inserted)."""
+        """Test failed async ingestion does not delete existing vectors if no insert started."""
         from app.routes.document_routes import _process_documents_async_pipeline
 
         mock_async_vector_store.aadd_documents = AsyncMock(
@@ -140,7 +140,6 @@ class TestBatchProcessing:
                     executor=None,
                 )
 
-        # Should not attempt rollback since nothing was inserted
         assert not mock_async_vector_store.delete.called
 
     # --- Sync Batched Tests ---
@@ -414,6 +413,53 @@ class TestProducerConsumerPattern:
                 )
 
     @pytest.mark.asyncio
+    async def test_rollback_waits_for_in_flight_parallel_insert(self):
+        """Rollback must not run while another batch insert can still commit."""
+        import asyncio
+
+        from app.routes.document_routes import _process_documents_async_pipeline
+
+        insert_started = asyncio.Event()
+        events = []
+
+        async def add_documents(docs, ids=None, executor=None):
+            idx = docs[0].metadata["idx"]
+            if idx == 0:
+                events.append("slow_insert_started")
+                insert_started.set()
+                await asyncio.sleep(0.05)
+                events.append("slow_insert_finished")
+                return ["slow_id"]
+
+            await insert_started.wait()
+            events.append("failing_insert")
+            raise ValueError("Test error")
+
+        async def delete(ids=None, executor=None):
+            events.append("rollback")
+
+        mock_store = AsyncMock()
+        mock_store.aadd_documents = add_documents
+        mock_store.delete = delete
+
+        docs = [
+            Document(page_content="slow", metadata={"idx": 0}),
+            Document(page_content="fail", metadata={"idx": 1}),
+        ]
+
+        with patch("app.routes.document_routes.EMBEDDING_BATCH_SIZE", 1):
+            with pytest.raises(ValueError, match="Test error"):
+                await _process_documents_async_pipeline(
+                    documents=docs,
+                    file_id="test",
+                    vector_store=mock_store,
+                    executor=None,
+                    parallel_execution=2,
+                )
+
+        assert events.index("slow_insert_finished") < events.index("rollback")
+
+    @pytest.mark.asyncio
     async def test_all_ids_collected_across_batches(self):
         """Test that IDs from all batches are collected."""
         from app.routes.document_routes import _process_documents_async_pipeline
@@ -433,6 +479,51 @@ class TestProducerConsumerPattern:
 
         assert len(result) == 5
         assert result == ["id1", "id2", "id3", "id4", "id5"]
+
+    @pytest.mark.asyncio
+    async def test_parallel_execution_processes_batches_concurrently_in_order(self):
+        """Multiple consumers should process batches concurrently and return IDs in batch order."""
+        import asyncio
+
+        from app.routes.document_routes import _process_documents_async_pipeline
+
+        active_batches = 0
+        max_active_batches = 0
+        active_lock = asyncio.Lock()
+
+        async def tracking_add_documents(docs, ids=None, executor=None):
+            nonlocal active_batches, max_active_batches
+            async with active_lock:
+                active_batches += 1
+                max_active_batches = max(max_active_batches, active_batches)
+
+            await asyncio.sleep(0.01)
+
+            async with active_lock:
+                active_batches -= 1
+
+            return [f"id_{doc.metadata['idx']}" for doc in docs]
+
+        mock_store = AsyncMock()
+        mock_store.aadd_documents = tracking_add_documents
+        mock_store.delete = AsyncMock()
+
+        docs = [
+            Document(page_content=f"doc_{i}", metadata={"idx": i}) for i in range(6)
+        ]
+
+        with patch("app.routes.document_routes.EMBEDDING_BATCH_SIZE", 1):
+            result = await _process_documents_async_pipeline(
+                documents=docs,
+                file_id="test",
+                vector_store=mock_store,
+                executor=None,
+                parallel_execution=3,
+                user_id="test_user",
+            )
+
+        assert max_active_batches > 1
+        assert result == [f"id_{i}" for i in range(6)]
 
 
 class TestSyncBatchedMongoCompat:
